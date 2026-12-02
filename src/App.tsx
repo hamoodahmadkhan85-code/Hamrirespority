@@ -5,7 +5,7 @@ import {
   Users, UserRound, CircleUserRound, Volume2, VolumeX, X, Zap,
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
-import { ref, set, onValue, off, get } from 'firebase/database';
+import { ref, set, onValue, off, get, update, remove, onDisconnect, runTransaction } from 'firebase/database';
 import {
   colors, colorOrder, slotColor, initialPawns, getLegalPawns,
   movePawn, hasWon, getNextTurn, getProgress, chooseComputerMove,
@@ -43,6 +43,30 @@ function App() {
   const [mySlot, setMySlot] = useState<number | null>(null);
   const [roomPlayers, setRoomPlayers] = useState<Record<number, string | null>>({ 1: null, 2: null, 3: null, 4: null });
   const roomRefKey = useRef<string | null>(null);
+  const [roomKey, setRoomKey] = useState<string | null>(null);
+  const [matchStatus, setMatchStatus] = useState('');
+  const hostRef = useRef(false);
+  const pendingModeRef = useRef<'friends' | 'online' | null>(null);
+  const gameStartedRef = useRef(false);
+
+  const countFilled = (slots: Record<number, string | null> | undefined): number =>
+    Object.values(slots ?? {}).filter(Boolean).length;
+
+  const startRoomGameFromData = useCallback((data: RoomState, mode: 'friends' | 'online') => {
+    const slots = data.slots ?? {};
+    const active = [1, 2, 3, 4].filter((s) => slots[s]).map((s) => slotColor[s]);
+    gameStartedRef.current = true;
+    setGameMode(mode);
+    setActiveColors(active.length >= 2 ? active : colorOrder);
+    setTurn(data.turn ?? 'blue');
+    setPawns(data.pawns ?? initialPawns());
+    setDice(data.dice ?? 0);
+    setPhase(data.phase ?? 'roll');
+    setLegalPawns(data.legalPawns ?? []);
+    setWinner(data.winner ?? null);
+    setMode('game');
+    setModal(null);
+  }, []);
 
   const [computerStep, setComputerStep] = useState(1);
   const [playerColor, setPlayerColor] = useState<Color>('blue');
@@ -64,7 +88,6 @@ function App() {
 
   const [unlimited, setUnlimited] = useState(false);
   const [applyMe, setApplyMe] = useState(true);
-  const [applyOpponents, setApplyOpponents] = useState(false);
   const [drag, setDrag] = useState(false);
   const [hDrag, setHDrag] = useState(false);
   const matrixRef = useRef<HTMLDivElement>(null);
@@ -73,10 +96,6 @@ function App() {
   const hIconDragData = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const dragMoved = useRef(false);
 
-  // Online matchmaking
-  const [matchTimer, setMatchTimer] = useState(0);
-  const [matchPlayers, setMatchPlayers] = useState(1);
-  const matchTimerRef = useRef<number | null>(null);
 
   // Smooth drag: direct DOM transform manipulation (no React re-renders per move)
   useEffect(() => {
@@ -109,37 +128,50 @@ function App() {
     return () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
   }, [hDrag]);
 
-  // Firebase room subscription
+  // Firebase room subscription: keeps every screen in sync with the shared room
   useEffect(() => {
-    if (!db || !roomRefKey.current) return;
-    const roomRef = ref(db, `rooms/${roomRefKey.current}`);
+    if (!db || !roomKey) return;
+    const roomRef = ref(db, `rooms/${roomKey}`);
     const handler = (snapshot: { val: () => RoomState | null }) => {
       const data = snapshot.val();
-      if (!data) return;
+      if (!data) {
+        if (!gameStartedRef.current) setRoomStatus('The room is no longer available');
+        return;
+      }
+      if (data.slots) setRoomPlayers(data.slots);
       if (data.turn) setTurn(data.turn);
       if (data.dice !== undefined) setDice(data.dice);
       if (data.phase) setPhase(data.phase);
       if (data.pawns) setPawns(data.pawns);
       if (data.legalPawns) setLegalPawns(data.legalPawns);
-      if (data.slots) setRoomPlayers(data.slots);
+      if (data.winner !== undefined) setWinner(data.winner ?? null);
+      const pending = pendingModeRef.current;
+      if (pending && !gameStartedRef.current) {
+        const filled = countFilled(data.slots);
+        if (data.started && filled >= 2) startRoomGameFromData(data, pending);
+        else if (!data.started && hostRef.current && filled >= 2) update(ref(db, `rooms/${roomKey}`), { started: true }).catch(() => {});
+      }
+      // If the active player dropped, the host advances the turn so the room never freezes
+      if (gameStartedRef.current && hostRef.current && data.phase === 'roll' && !data.winner) {
+        const slots = data.slots ?? {};
+        const turnSlot = [1, 2, 3, 4].find((s) => slotColor[s] === data.turn);
+        if (turnSlot && !slots[turnSlot]) {
+          const filledSlots = [1, 2, 3, 4].filter((s) => slots[s]);
+          if (filledSlots.length >= 2) {
+            const nextSlot = filledSlots.find((s) => s > turnSlot) ?? filledSlots[0];
+            update(ref(db, `rooms/${roomKey}`), { turn: slotColor[nextSlot], dice: 0, phase: 'roll' as GamePhase, legalPawns: [] }).catch(() => {});
+          }
+        }
+      }
     };
     onValue(roomRef, handler);
     return () => off(roomRef, 'value', handler);
-  }, [roomRefKey.current]);
+  }, [roomKey, startRoomGameFromData]);
 
   const pushRoomState = useCallback((partial: Partial<RoomState>) => {
     if (!db || !roomRefKey.current) return;
-    set(ref(db, `rooms/${roomRefKey.current}`), {
-      hostName: name,
-      turn,
-      dice,
-      phase,
-      pawns,
-      legalPawns,
-      slots: roomPlayers,
-      ...partial,
-    }).catch(() => {});
-  }, [name, turn, dice, phase, pawns, legalPawns, roomPlayers]);
+    update(ref(db, `rooms/${roomRefKey.current}`), partial as Record<string, unknown>).catch(() => {});
+  }, []);
 
   const startGame = (selected: Color[], mode: GameMode) => {
     setGameMode(mode);
@@ -173,6 +205,7 @@ function App() {
   const rollDice = useCallback(() => {
     if (rolling || phase !== 'roll' || winner) return;
     if (!activeColors.includes(turn)) return;
+    if ((gameMode === 'friends' || gameMode === 'online') && (!mySlot || slotColor[mySlot] !== turn)) return;
     setRolling(true);
     setDiceAnim(true);
     let animCount = 0;
@@ -203,26 +236,35 @@ function App() {
         }
       }
     }, 80);
-  }, [rolling, phase, winner, turn, pawns, activeColors, computeDice, pushRoomState]);
+  }, [rolling, phase, winner, turn, pawns, activeColors, computeDice, pushRoomState, mySlot, gameMode]);
 
   const movePawnByPlayer = useCallback((color: Color, pawnIndex: number) => {
     if (phase !== 'move' || color !== turn || rolling) return;
     if (!activeColors.includes(color)) return;
     if (!legalPawns.includes(pawnIndex)) return;
+    if ((gameMode === 'friends' || gameMode === 'online') && (!mySlot || slotColor[mySlot] !== turn)) return;
     const newPawns = movePawn(color, pawnIndex, dice, pawns);
+    let captured = false;
+    for (const other of colorOrder) {
+      if (other === color) continue;
+      for (let i = 0; i < 4; i++) {
+        if (pawns[other][i] >= 0 && newPawns[other][i] === -1) captured = true;
+      }
+    }
     setPawns(newPawns);
-    setPhase('roll');
     setDice(0);
     setLegalPawns([]);
     if (hasWon(color, newPawns)) {
       setWinner(color);
+      setPhase('gameover');
+      pushRoomState({ pawns: newPawns, phase: 'gameover' as GamePhase, legalPawns: [], winner: color });
       return;
     }
-    const isExtraTurn = dice === 6;
-    const next = isExtraTurn ? turn : getNextTurn(turn, activeColors);
+    setPhase('roll');
+    const next = dice === 6 || captured ? turn : getNextTurn(turn, activeColors);
     setTurn(next);
-    if (roomRefKey.current) pushRoomState({ pawns: newPawns, phase: 'roll' as GamePhase, dice: 0, legalPawns: [], turn: next });
-  }, [phase, turn, rolling, legalPawns, dice, pawns, activeColors, pushRoomState]);
+    pushRoomState({ pawns: newPawns, phase: 'roll' as GamePhase, dice: 0, legalPawns: [], turn: next });
+  }, [phase, turn, rolling, legalPawns, dice, pawns, activeColors, mySlot, gameMode, pushRoomState]);
 
   // Computer bot: auto-roll and auto-move
   useEffect(() => {
@@ -245,43 +287,65 @@ function App() {
 
   const showFriends = () => { setModal('friends'); setRoomStatus(''); setRoomCode(''); };
 
-  const createRoom = () => {
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    setRoomCode(code);
-    setIsHost(true);
-    setMySlot(1);
-    setRoomPlayers({ 1: name, 2: null, 3: null, 4: null });
-    setRoomStatus('Room created · share the code with friends');
-    if (db) {
-      roomRefKey.current = code;
-      const fresh = initialPawns();
-      set(ref(db, `rooms/${code}`), {
-        hostName: name, turn: 'blue' as Color, dice: 0, phase: 'roll' as GamePhase,
-        pawns: fresh, legalPawns: [], slots: { 1: name, 2: null, 3: null, 4: null },
-      }).catch(() => setRoomStatus('Room created locally · online sync unavailable'));
-    } else {
-      setRoomStatus('Room created · online sync needs Firebase config');
+  const claimSlot = (code: string, slot: number) => {
+    roomRefKey.current = code;
+    setRoomKey(code);
+    onDisconnect(ref(db, `rooms/${code}/slots/${slot}`)).set(null).catch(() => {});
+  };
+
+  const createRoom = async () => {
+    if (!db) return;
+    setRoomStatus('Creating room...');
+    const fresh = initialPawns();
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const roomRef = ref(db, `rooms/${code}`);
+      try {
+        const snapshot = await get(roomRef);
+        if (snapshot.exists()) continue;
+        const slots = { 1: name, 2: null, 3: null, 4: null };
+        await set(roomRef, {
+          hostName: name, isPublic: false, started: false, turn: 'blue' as Color, dice: 0,
+          phase: 'roll' as GamePhase, pawns: fresh, legalPawns: [], slots,
+        });
+        hostRef.current = true;
+        pendingModeRef.current = 'friends';
+        gameStartedRef.current = false;
+        setRoomCode(code);
+        setIsHost(true);
+        setMySlot(1);
+        setRoomPlayers(slots);
+        setRoomStatus('Room created · share the code with friends');
+        claimSlot(code, 1);
+        return;
+      } catch { continue; }
     }
+    setRoomStatus('Could not create a room · check your connection and try again');
   };
 
   const joinRoom = async () => {
-    if (roomCode.length !== 6) return;
-    if (!db) { setRoomStatus('Cannot connect · Firebase not configured'); return; }
-    roomRefKey.current = roomCode;
+    if (roomCode.length !== 6 || !db) return;
+    setRoomStatus('Joining...');
     const roomRef = ref(db, `rooms/${roomCode}`);
     try {
       const snapshot = await get(roomRef);
       const data = snapshot.val() as RoomState | null;
       if (!data) { setRoomStatus('Invalid Room Code'); return; }
+      if (data.started) { setRoomStatus('That game is already in progress'); return; }
       const slots = data.slots ?? { 1: null, 2: null, 3: null, 4: null };
       let assignedSlot: number | null = null;
-      for (let i = 1; i <= 4; i++) { if (!slots[i]) { assignedSlot = i; slots[i] = name; break; } }
+      for (let i = 1; i <= 4; i++) { if (!slots[i]) { assignedSlot = i; break; } }
       if (!assignedSlot) { setRoomStatus('Room Full'); return; }
+      const claim = await runTransaction(ref(db, `rooms/${roomCode}/slots/${assignedSlot}`), (current) => (current === null ? name : undefined));
+      if (!claim.committed) { setRoomStatus('Room Full'); return; }
+      hostRef.current = false;
+      pendingModeRef.current = 'friends';
+      gameStartedRef.current = false;
       setIsHost(false);
       setMySlot(assignedSlot);
-      setRoomPlayers(slots);
-      setRoomStatus(`Joined as ${colors[slotColor[assignedSlot]].label}`);
-      set(ref(db, `rooms/${roomCode}/slots/${assignedSlot}`), name).catch(() => {});
+      setRoomPlayers({ ...slots, [assignedSlot]: name });
+      setRoomStatus(`Joined as ${colors[slotColor[assignedSlot]].label} · waiting for host to start`);
+      claimSlot(roomCode, assignedSlot);
     } catch { setRoomStatus('Connection error'); }
   };
 
@@ -302,67 +366,98 @@ function App() {
     else { setPasswordError(true); setPassword(''); window.setTimeout(() => setPasswordError(false), 1500); }
   };
 
-  const startMatchmaking = () => {
+  const startMatchmaking = async () => {
+    if (!db) return;
     setModal('online');
-    setMatchTimer(20);
-    setMatchPlayers(1);
-    matchTimerRef.current = window.setInterval(() => {
-      setMatchTimer((prev) => {
-        if (prev <= 1) {
-          if (matchTimerRef.current) { clearInterval(matchTimerRef.current); matchTimerRef.current = null; }
-          return 0;
+    setMatchStatus('Searching for an open table...');
+    try {
+      const snapshot = await get(ref(db, 'rooms'));
+      const rooms = snapshot.val() as Record<string, RoomState> | null;
+      if (rooms) {
+        for (const [code, room] of Object.entries(rooms)) {
+          if (!room || room.isPublic !== true || room.started) continue;
+          const slots = room.slots ?? { 1: null, 2: null, 3: null, 4: null };
+          const openSlot = [1, 2, 3, 4].find((s) => !slots[s]);
+          if (!openSlot) continue;
+          const claim = await runTransaction(ref(db, `rooms/${code}/slots/${openSlot}`), (current) => (current === null ? name : undefined));
+          if (!claim.committed) continue;
+          hostRef.current = false;
+          pendingModeRef.current = 'online';
+          gameStartedRef.current = false;
+          setIsHost(false);
+          setMySlot(openSlot);
+          setRoomPlayers({ ...slots, [openSlot]: name });
+          setRoomCode(code);
+          setMatchStatus(`Joined an open table as ${colors[slotColor[openSlot]].label}`);
+          claimSlot(code, openSlot);
+          return;
         }
-        return prev - 1;
+      }
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const roomRef = ref(db, `rooms/${code}`);
+      const exists = await get(roomRef);
+      if (exists.exists()) { setMatchStatus('Search failed · try again'); return; }
+      const slots = { 1: name, 2: null, 3: null, 4: null };
+      await set(roomRef, {
+        hostName: name, isPublic: true, started: false, turn: 'blue' as Color, dice: 0,
+        phase: 'roll' as GamePhase, pawns: initialPawns(), legalPawns: [], slots,
       });
-    }, 1000);
+      hostRef.current = true;
+      pendingModeRef.current = 'online';
+      gameStartedRef.current = false;
+      setIsHost(true);
+      setMySlot(1);
+      setRoomPlayers(slots);
+      setRoomCode(code);
+      setMatchStatus('Waiting for players to join your table...');
+      claimSlot(code, 1);
+    } catch { setMatchStatus('Connection error · try again'); }
   };
 
-  useEffect(() => {
-    if (modal !== 'online' || matchTimer === 0) return;
-    const fakeJoin = window.setTimeout(() => {
-      setMatchPlayers((p) => Math.min(p + 1, 4));
-    }, 5000 + Math.random() * 8000);
-    return () => clearTimeout(fakeJoin);
-  }, [modal, matchTimer]);
-
-  const finishMatchmaking = () => {
-    if (matchTimerRef.current) { clearInterval(matchTimerRef.current); matchTimerRef.current = null; }
-    const botNames = ['Ahmed', 'Hamza', 'Zayd', 'Omar', 'Bilal', 'Ali', 'Hassan', 'Usman'];
-    const needed = 4 - matchPlayers;
-    const bots: string[] = [];
-    const pool = [...botNames];
-    for (let i = 0; i < needed; i++) {
-      const idx = Math.floor(Math.random() * pool.length);
-      bots.push(pool.splice(idx, 1)[0]);
-    }
-    const allNames = [name, ...bots];
-    const activeSlots = allNames.length;
-    const selected = colorOrder.slice(0, activeSlots);
-    const botColors = selected.slice(1);
-    setComputerColors(botColors);
-    setPlayerColor('blue');
-    setMySlot(1);
-    startGame(selected, 'computer');
+  const leaveOnlineRoom = () => {
+    if (!db || !roomRefKey.current) return;
+    const code = roomRefKey.current;
+    if (hostRef.current && !gameStartedRef.current) remove(ref(db, `rooms/${code}`)).catch(() => {});
+    else if (mySlot) set(ref(db, `rooms/${code}/slots/${mySlot}`), null).catch(() => {});
   };
-
-  useEffect(() => {
-    if (modal === 'online' && matchTimer === 0) finishMatchmaking();
-  }, [modal, matchTimer]);
 
   const cancelMatchmaking = () => {
-    if (matchTimerRef.current) { clearInterval(matchTimerRef.current); matchTimerRef.current = null; }
+    leaveOnlineRoom();
+    roomRefKey.current = null;
+    setRoomKey(null);
+    hostRef.current = false;
+    pendingModeRef.current = null;
     setModal(null);
-    setMatchTimer(0);
+    setMySlot(null);
+    setRoomCode('');
+    setRoomPlayers({ 1: null, 2: null, 3: null, 4: null });
   };
 
-  const startRoomGame = () => { startGame(colorOrder, 'friends'); if (roomRefKey.current) pushRoomState({ turn: 'blue' }); };
-  const exitGame = () => { if (roomRefKey.current && db) set(ref(db, `rooms/${roomRefKey.current}`), null).catch(() => {}); roomRefKey.current = null; setMode('home'); setWinner(null); };
+  const startRoomGame = () => { if (db && roomRefKey.current) update(ref(db, `rooms/${roomRefKey.current}`), { started: true }).catch(() => {}); };
+  const exitGame = () => {
+    leaveOnlineRoom();
+    roomRefKey.current = null;
+    setRoomKey(null);
+    hostRef.current = false;
+    pendingModeRef.current = null;
+    gameStartedRef.current = false;
+    setMode('home');
+    setWinner(null);
+    setMySlot(null);
+    setRoomCode('');
+    setRoomPlayers({ 1: null, 2: null, 3: null, 4: null });
+  };
 
   const playerLabel = (color: Color) => {
     if (gameMode === 'computer') {
       if (color === playerColor) return 'Player 1';
       const computerIndex = computerColors.indexOf(color);
       return computerIndex >= 0 ? `Computer ${computerIndex + 1}` : `${colors[color].label} Player`;
+    }
+    if ((gameMode === 'friends' || gameMode === 'online') && roomKey) {
+      const slot = [1, 2, 3, 4].find((s) => slotColor[s] === color);
+      if (slot && roomPlayers[slot]) return roomPlayers[slot] as string;
+      return `${colors[color].label} (waiting)`;
     }
     return color === slotColor[mySlot ?? 0] && mySlot ? name : `${colors[color].label} Player`;
   };
@@ -411,7 +506,7 @@ function App() {
       {modal === 'friends' && <FriendsModal roomCode={roomCode} setRoomCode={setRoomCode} roomStatus={roomStatus} roomPlayers={roomPlayers} isHost={isHost} onCreate={createRoom} onJoin={joinRoom} onStart={startRoomGame} onClose={() => setModal(null)} />}
       {modal === 'pass' && <PassModal selected={passPlayers} setSelected={setPassPlayers} onStart={() => startGame(passPlayers, 'pass')} onClose={() => setModal(null)} />}
       {modal === 'computer' && <ComputerModal step={computerStep} setStep={setComputerStep} playerColor={playerColor} setPlayerColor={setPlayerColor} opponents={opponents} setOpponents={setOpponents} selected={computerColors} setSelected={setComputerColors} onStart={() => startGame([playerColor, ...computerColors], 'computer')} onClose={() => setModal(null)} />}
-      {modal === 'online' && <OnlineModal timer={matchTimer} players={matchPlayers} onCancel={cancelMatchmaking} onForceStart={finishMatchmaking} onClose={() => setModal(null)} />}
+      {modal === 'online' && <OnlineModal status={matchStatus} players={roomPlayers} onCancel={cancelMatchmaking} onRetry={startMatchmaking} />}
       {helpVisible && <RulesModal onClose={() => setHelpVisible(false)} />}
 
       {mode === 'game' && matrix && matrixState === 'full' && (
@@ -589,9 +684,9 @@ function MatrixHIcon({ hIconRef, startHDrag, onOpen }: { hIconRef: React.RefObje
 
 function MatrixToggle({ label, active, setActive }: { label: string; active: boolean; setActive: (v: boolean) => void }) { return <button className="matrix-toggle" onClick={() => setActive(!active)}><span>{label}</span><Toggle active={active} /></button>; }
 
-function OnlineModal({ timer, players, onCancel, onForceStart, onClose }: { timer: number; players: number; onCancel: () => void; onForceStart: () => void; onClose: () => void }) {
-  const slots = [1, 2, 3, 4];
-  return <ModalFrame title="FINDING PLAYERS" onClose={onClose}><div className="matchmaking-timer">{timer > 0 ? `${timer}s` : 'Matching...'}</div><div className="matchmaking-bar"><div className="matchmaking-fill" style={{ width: `${((20 - timer) / 20) * 100}%` }} /></div><p className="modal-intro">Scanning for real players · bots fill empty slots after 20s</p><div className="room-slots">{slots.map((slot) => <i key={slot} className={slot <= players ? 'filled' : ''}>{slot <= players ? (slot === 1 ? 'You' : 'Player joined') : 'Searching...'}</i>)}</div><p className="selection-note">{players}/4 players found</p>{players >= 2 && <button className="primary-button" onClick={onForceStart}>Start Now ({players} players)</button>}<button className="text-button" onClick={onCancel}>Cancel</button></ModalFrame>;
+function OnlineModal({ status, players, onCancel, onRetry }: { status: string; players: Record<number, string | null>; onCancel: () => void; onRetry: () => void }) {
+  const filled = [1, 2, 3, 4].filter((s) => players[s]).length;
+  return <ModalFrame title="FINDING PLAYERS" onClose={onCancel}><div className="connection-pill"><span className="pulse-dot" /> Live matchmaking · real players worldwide</div><div className="matchmaking-timer">{filled >= 2 ? 'Match ready!' : 'Matching...'}</div><p className="modal-intro">{status || 'Scanning for real players'}</p><div className="room-slots">{[1, 2, 3, 4].map((slot) => <i key={slot} className={players[slot] ? 'filled' : ''}>{players[slot] ? players[slot] : 'Searching...'}</i>)}</div><p className="selection-note">{filled}/4 players found · the match starts automatically</p>{filled < 2 && <button className="text-button" onClick={onRetry}>Search again</button>}<button className="text-button" onClick={onCancel}>Cancel</button></ModalFrame>;
 }
 
 function RulesModal({ onClose }: { onClose: () => void }) {

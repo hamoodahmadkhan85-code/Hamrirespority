@@ -135,10 +135,13 @@ export function chooseComputerMove(color: Color, pawns: Pawns, dice: number, leg
 
 export type RoomState = {
   hostName: string;
+  isPublic?: boolean;
+  started?: boolean;
   turn: Color;
   dice: number;
   phase: GamePhase;
   pawns: Pawns;
   legalPawns: number[];
   slots: Record<number, string | null>;
+  winner?: Color | null;
 };
